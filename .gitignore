@@ -1,0 +1,16 @@
+.gradle/
+build/
+**/build/
+local.properties
+.idea/
+*.iml
+*.apk
+*.aab
+*.wav
+*.onnx
+*.onnx.json
+.DS_Store
+out/
+models/
+mobei_models/
+*.mobei_*_lex_v*.bin
