@@ -98,14 +98,43 @@ jobs:
           python3 -m pip install --break-system-packages --no-cache-dir \
             setuptools wheel==0.45.1 numpy packaging flatbuffers sympy cerberus psutil onnx
 
-      - name: Cache vcpkg binary archives
+      - name: Cache Gradle & vcpkg archives
         uses: actions/cache@v4
         with:
           path: |
             /home/runner/.cache/vcpkg/archives
+            /home/runner/.gradle/caches
+            /home/runner/.gradle/wrapper
           key: ort-${{ env.ORT_VER }}-vcpkg-${{ runner.os }}-${{ hashFiles('.github/onnxruntime/**') }}
           restore-keys: |
             ort-${{ env.ORT_VER }}-vcpkg-${{ runner.os }}-
+
+      - name: Configure Gradle Maven Central mirror fallback
+        run: |
+          mkdir -p /home/runner/.gradle/init.d
+          cat << 'GRADLE' > /home/runner/.gradle/init.d/maven-mirror.gradle
+          gradle.beforeSettings { settings ->
+              settings.pluginManagement {
+                  repositories {
+                      maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
+                      gradlePluginPortal()
+                      mavenCentral()
+                  }
+              }
+          }
+          allprojects {
+              buildscript {
+                  repositories {
+                      maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
+                      mavenCentral()
+                  }
+              }
+              repositories {
+                  maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
+                  mavenCentral()
+              }
+          }
+          GRADLE
 
       - name: Clone ONNX Runtime (${{ env.ORT_TAG }})
         run: |
