@@ -2,6 +2,7 @@ package com.storm.mobei.tts.core
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtException
 import ai.onnxruntime.OrtSession
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -307,17 +308,8 @@ class MobeiTtsEngine private constructor(
         synchronized(maleSessionLock) {
             if (closed) return null
             secondaryMaleSession?.let { return it }
-            val opts = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(threads.coerceIn(1, 6))
-                setInterOpNumThreads(1)
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            }
-            return try {
-                env.createSession(secondaryMaleFile.absolutePath, opts).also {
-                    secondaryMaleSession = it
-                }
-            } finally {
-                opts.close()
+            return createSessionWithFallback(env, secondaryMaleFile.absolutePath, threads).also {
+                secondaryMaleSession = it
             }
         }
     }
@@ -558,6 +550,46 @@ class MobeiTtsEngine private constructor(
                 ?: PIPER_DUAL_SPEAKERS.firstOrNull { it.sid == sid }?.displayName
                 ?: "离线音色 #$sid"
 
+        internal fun createSessionWithOptLevel(
+            env: OrtEnvironment,
+            modelPath: String,
+            threads: Int,
+            optLevel: OrtSession.SessionOptions.OptLevel,
+        ): OrtSession {
+            val opts = OrtSession.SessionOptions().apply {
+                setIntraOpNumThreads(threads.coerceIn(1, 6))
+                setInterOpNumThreads(1)
+                setOptimizationLevel(optLevel)
+            }
+            return try {
+                env.createSession(modelPath, opts)
+            } finally {
+                opts.close()
+            }
+        }
+
+        internal fun createSessionWithFallback(
+            env: OrtEnvironment,
+            modelPath: String,
+            threads: Int,
+        ): OrtSession {
+            return try {
+                createSessionWithOptLevel(
+                    env = env,
+                    modelPath = modelPath,
+                    threads = threads,
+                    optLevel = OrtSession.SessionOptions.OptLevel.ALL_OPT,
+                )
+            } catch (_: OrtException) {
+                createSessionWithOptLevel(
+                    env = env,
+                    modelPath = modelPath,
+                    threads = threads,
+                    optLevel = OrtSession.SessionOptions.OptLevel.BASIC_OPT,
+                )
+            }
+        }
+
         @JvmStatic
         @JvmOverloads
         fun open(modelDir: File, threads: Int = recommendedThreads()): MobeiTtsEngine {
@@ -565,11 +597,6 @@ class MobeiTtsEngine private constructor(
             val tokensFile = File(modelDir, "tokens.txt")
 
             val env = OrtEnvironment.getEnvironment()
-            val opts = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(threads.coerceIn(1, 6))
-                setInterOpNumThreads(1)
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            }
 
             return if (voicesFile.exists()) {
                 require(tokensFile.exists()) { "缺少音素表 tokens.txt" }
@@ -580,8 +607,7 @@ class MobeiTtsEngine private constructor(
                 require(zhLexiconFile.exists()) { "缺少中文词典 lexicon-zh.txt" }
 
                 val lexicon = MobeiLexicon.load(tokensFile, zhLexiconFile, enLexiconFile, isPiper = false)
-                val session = env.createSession(modelFile.absolutePath, opts)
-                opts.close()
+                val session = createSessionWithFallback(env, modelFile.absolutePath, threads)
 
                 val meta = session.metadata.customMetadata
                 val sampleRate = meta["sample_rate"]?.toIntOrNull() ?: 24000
@@ -657,8 +683,7 @@ class MobeiTtsEngine private constructor(
                 )
                 val maleLexicon = lexicon.withGroupPadZero(isMaleSuxin)
 
-                val primarySession = env.createSession(primaryFile.absolutePath, opts)
-                opts.close()
+                val primarySession = createSessionWithFallback(env, primaryFile.absolutePath, threads)
 
                 val meta = primarySession.metadata.customMetadata
                 val sampleRate = meta["sample_rate"]?.toIntOrNull() ?: 22050
