@@ -16,7 +16,25 @@ jobs:
           distribution: temurin
           java-version: 17
           cache: gradle
-      - uses: android-actions/setup-android@v3
+      - name: Setup Android SDK 35
+        run: |
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMGR=""
+          for candidate in \
+            "${SDK_DIR}/cmdline-tools/latest/bin/sdkmanager" \
+            "${SDK_DIR}/cmdline-tools/16.0/bin/sdkmanager" \
+            "${SDK_DIR}/cmdline-tools/bin/sdkmanager"; do
+            if [ -x "$candidate" ]; then
+              SDKMGR="$candidate"
+              break
+            fi
+          done
+          if [ -z "$SDKMGR" ]; then
+            SDKMGR="$(find "${SDK_DIR}/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)"
+          fi
+          yes | "$SDKMGR" --licenses >/dev/null || true
+          "$SDKMGR" --install "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_HOME=${SDK_DIR}" >> "$GITHUB_ENV"
       - name: Run core JVM unit tests
         run: ./gradlew :mobei-tts-core:test --no-daemon
       - name: Compile JVM & Android demo modules
