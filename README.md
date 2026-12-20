@@ -119,6 +119,14 @@ player.speakArticle(novelChapterText, speakerId = engine.defaultFemaleSid(), spe
 
 > \* 注：`whisper-small` 对中文文学同音词（如「呢喃/泥南」「细雪/吸血」「长剑/常见」）存在约 5%~8% 的固有 ASR 同音字误差；三套语音包经漠北 DSP 处理后响度均稳定在 `-19.6 ~ -19.7 dBFS`，全程 `0.00%` 削波失真。
 
+### Android 真机实测（Mobei Bench）
+
+使用内置手机端跑分 App（`:examples:android-demo`）跑同一套 12 句标准中文小说语料（4 线程纯 CPU 离线推理）：
+
+| 设备 / 芯片 | 语音包 | 冷 / 热加载 | 平均首包 TTFA | 实时率 RTF | 吞吐率 | 综合得分 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **Xiaomi 21121210G**（骁龙 8 Gen 1 / SM8450） | **Suxin-Light**（INT8） | 3318ms / **1141ms** | **234 ms**（最低 46ms） | **0.059** (16.9x) | **88.1 字/秒** | **5347**（A 畅快离线） |
+
 复现跑分命令：
 
 ```bash
