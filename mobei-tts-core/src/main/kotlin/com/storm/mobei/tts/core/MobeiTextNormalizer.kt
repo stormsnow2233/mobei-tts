@@ -22,8 +22,25 @@ object MobeiTextNormalizer {
     private val DECIMAL_REGEX = Regex("""(-?)(\d+)\.(\d+)""")
     private val INTEGER_REGEX = Regex("""(-?)(\d+)""")
 
-    fun normalizeForKokoro(raw: String): String {
-        if (raw.isBlank()) return ""
+    /** 规范化后的文本 + 数字读法片段（[numberSpans] 为 [text] 中由阿拉伯数字/温度/百分比/时间等替换产生的字符区间）。 */
+    data class NormalizedText(val text: String, val numberSpans: List<IntRange>)
+
+    private const val SPAN_START = '\uE000'
+    private const val SPAN_END = '\uE001'
+
+    fun normalizeForKokoro(raw: String): String = normalizeInternal(raw, recordSpans = false).first
+
+    /**
+     * 与 [normalizeForKokoro] 输出完全一致，同时记录数字读法片段，供韵律规划判断"含数字分句"与局部语速提升
+     * （含小数点的读法如"三十八点五" / 时间"八点零五分"视为小数类）。
+     */
+    fun normalizeWithNumberSpans(raw: String): NormalizedText {
+        val (text, spans) = normalizeInternal(raw, recordSpans = true)
+        return NormalizedText(text, spans)
+    }
+
+    private fun normalizeInternal(raw: String, recordSpans: Boolean): Pair<String, List<IntRange>> {
+        if (raw.isBlank()) return "" to emptyList()
         val sb = StringBuilder(raw.length)
         for (ch in raw) {
             sb.append(
@@ -36,26 +53,29 @@ object MobeiTextNormalizer {
             )
         }
         var text = sb.toString()
+        val wrap: (String) -> String = if (recordSpans) { s -> "$SPAN_START$s$SPAN_END" } else { s -> s }
 
         text = FULL_DATE_REGEX.replace(text) { m ->
             val y = readDigits(m.groupValues[1])
             val mon = readCardinal(m.groupValues[2])
             val day = readCardinal(m.groupValues[3])
-            "${y}年${mon}月${day}日"
+            wrap("${y}年${mon}月${day}日")
         }
 
         text = YEAR_REGEX.replace(text) { m ->
-            "${readDigits(m.groupValues[1])}年"
+            wrap("${readDigits(m.groupValues[1])}年")
         }
 
         text = TIME_REGEX.replace(text) { m ->
             val hh = readCardinal(m.groupValues[1])
             val mmRaw = m.groupValues[2]
-            when {
-                mmRaw == "00" -> "${hh}点"
-                mmRaw.startsWith("0") -> "${hh}点零${readCardinal(mmRaw.substring(1))}分"
-                else -> "${hh}点${readCardinal(mmRaw)}分"
-            }
+            wrap(
+                when {
+                    mmRaw == "00" -> "${hh}点"
+                    mmRaw.startsWith("0") -> "${hh}点零${readCardinal(mmRaw.substring(1))}分"
+                    else -> "${hh}点${readCardinal(mmRaw)}分"
+                }
+            )
         }
 
         text = CELSIUS_REGEX.replace(text) { m ->
@@ -68,7 +88,7 @@ object MobeiTextNormalizer {
             } else {
                 readCardinal(parts[0])
             }
-            "${neg}${spoken}摄氏度"
+            wrap("${neg}${spoken}摄氏度")
         }
 
         text = PERCENT_REGEX.replace(text) { m ->
@@ -81,7 +101,7 @@ object MobeiTextNormalizer {
             } else {
                 readCardinal(parts[0])
             }
-            "百分之$neg$spoken"
+            wrap("百分之$neg$spoken")
         }
 
         text = SPEED_REGEX.replace(text) { m ->
@@ -92,30 +112,50 @@ object MobeiTextNormalizer {
             } else {
                 readCardinal(parts[0])
             }
-            "${spoken}倍"
+            wrap("${spoken}倍")
         }
 
         text = CHAPTER_REGEX.replace(text) { m ->
             val n = readCardinal(m.groupValues[1])
-            "第$n${m.groupValues[2]}"
+            wrap("第$n${m.groupValues[2]}")
         }
 
         text = DECIMAL_REGEX.replace(text) { m ->
             val neg = if (m.groupValues[1] == "-") "负" else ""
-            "$neg${readCardinal(m.groupValues[2])}点${readDigits(m.groupValues[3])}"
+            wrap("$neg${readCardinal(m.groupValues[2])}点${readDigits(m.groupValues[3])}")
         }
 
         text = INTEGER_REGEX.replace(text) { m ->
             val neg = if (m.groupValues[1] == "-") "负" else ""
             val digits = m.groupValues[2]
-            if (digits.length >= 2 && digits.startsWith("0") || digits.length > 8) {
-                "$neg${readDigits(digits)}"
+            val reading = if (digits.length >= 2 && digits.startsWith("0") || digits.length > 8) {
+                readDigits(digits)
             } else {
-                "$neg${readCardinal(digits)}"
+                readCardinal(digits)
             }
+            wrap("$neg$reading")
         }
 
-        return replacePunctuations(text)
+        val punctuated = replacePunctuations(text)
+        if (!recordSpans) return punctuated to emptyList()
+
+        // 去掉区间标记并记录各数字读法在规范化文本中的位置
+        val clean = StringBuilder(punctuated.length)
+        val spans = ArrayList<IntRange>()
+        var spanStart = -1
+        for (ch in punctuated) {
+            when (ch) {
+                SPAN_START -> spanStart = clean.length
+                SPAN_END -> {
+                    if (spanStart >= 0 && clean.length > spanStart) {
+                        spans.add(spanStart until clean.length)
+                    }
+                    spanStart = -1
+                }
+                else -> clean.append(ch)
+            }
+        }
+        return clean.toString() to spans
     }
 
     fun replacePunctuations(text: String): String {

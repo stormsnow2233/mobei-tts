@@ -4,6 +4,7 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtException
 import ai.onnxruntime.OrtSession
+import kotlinx.coroutines.runBlocking
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.RandomAccessFile
@@ -21,7 +22,12 @@ import kotlin.math.tanh
  * 相比通用推理封装的针对性优化：
  * 1. 按需从 `voices.bin` 随机读取单条 1KB 风格向量并做小容量 LRU 缓存，避免常驻 52MB 内存；
  * 2. 专为手机端中大核调优线程数 + `ALL_OPT` 图优化；
- * 3. 输出音频自动做直流偏置消除、轻度暖声均衡、响度平稳化、C1 连续软膝限幅与 8ms 余弦淡入淡出，直接产出 16-bit PCM 流。
+ * 3. 输出音频自动做直流偏置消除、轻度声线均衡（苏心轻语含 4.5 kHz 宽带缓坡高架空气感补偿）、
+ *    C1 连续软膝限幅与 8 ms 淡入 + 24 ms 余弦淡出；
+ * 4. 整段一次性合成路径（[synthesizePcm16]）额外经 [MobeiMastering] 做 ITU-R BS.1770 整段 LUFS 归一、
+ *    限制器与 -60 dBFS 极轻粉红噪声底；流式路径保留逐块 RMS 响度平稳化；
+ * 5. 苏心轻语默认旁路 TD-PSOLA 波形改调，按分句规划做局部数字加速、短句从容收尾（≤10 词 +0.04 length_scale）
+ *    与超长无标点分句微停顿。
  */
 class MobeiTtsEngine private constructor(
     private val modelDir: File,
@@ -111,44 +117,84 @@ class MobeiTtsEngine private constructor(
     fun speakerDisplayName(sid: Int): String =
         availableSpeakers.firstOrNull { it.sid == sid }?.displayName ?: Companion.speakerDisplayName(sid)
 
+    /**
+     * 一次性合成整段文本并返回完整 PCM：
+     * 先按分块合成、拼接（含自然停顿），最后做整段母带处理（LUFS 归一 + 软膝限幅 + 极轻粉红噪声底），
+     * 保证块间响度一致、句间静音不产生"真空感"。Windows GUI 与 CLI 走此路径。
+     */
     @JvmOverloads
     fun synthesizePcm16(
         text: String,
         sid: Int = defaultFemaleSid(),
         speed: Float = 1.0f,
+        shouldContinue: () -> Boolean = { true },
     ): PcmResult {
         val t0 = System.nanoTime()
         val pieces = ArrayList<ShortArray>()
         val gaps = ArrayList<Int>()
         var totalSamples = 0
-        runSynthesizeStreaming(text = text, sid = sid, speed = speed) { piece, gapBefore ->
-            pieces.add(piece)
-            gaps.add(gapBefore)
-            totalSamples += gapBefore + piece.size
+        runBlocking {
+            synthesizeChunksStreaming(
+                text = text,
+                sid = sid,
+                speed = speed,
+                shouldContinue = shouldContinue,
+                chunkLoudness = false,
+            ) { piece, gapBefore ->
+                pieces.add(piece)
+                gaps.add(gapBefore)
+                totalSamples += gapBefore + piece.size
+            }
         }
-        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
         if (pieces.isEmpty()) {
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
             return PcmResult(ShortArray(0), sampleRate, elapsedMs)
         }
-        if (pieces.size == 1 && gaps[0] == 0) {
-            return PcmResult(pieces[0], sampleRate, elapsedMs)
+        val combined = if (pieces.size == 1 && gaps[0] == 0) {
+            pieces[0]
+        } else {
+            val buffer = ShortArray(totalSamples)
+            var offset = 0
+            for (i in pieces.indices) {
+                offset += gaps[i]
+                val piece = pieces[i]
+                System.arraycopy(piece, 0, buffer, offset, piece.size)
+                offset += piece.size
+            }
+            buffer
         }
-        val combined = ShortArray(totalSamples)
-        var offset = 0
-        for (i in pieces.indices) {
-            offset += gaps[i]
-            val piece = pieces[i]
-            System.arraycopy(piece, 0, combined, offset, piece.size)
-            offset += piece.size
-        }
-        return PcmResult(combined, sampleRate, elapsedMs)
+        val mastered = MobeiMastering.masterWholeClip(combined, sampleRate)
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+        return PcmResult(mastered, sampleRate, elapsedMs)
     }
 
+    /**
+     * 流式合成接口（保留给 CLI 流式播放与 Android `MobeiAudioTrackPlayer` 首包即播）：
+     * 逐块回调 PCM 与块前停顿；因无法预知整段响度，仍保留逐块 RMS 响度平稳化与逐块后处理。
+     */
     suspend fun synthesizePcm16Streaming(
         text: String,
         sid: Int = defaultFemaleSid(),
         speed: Float = 1.0f,
         shouldContinue: () -> Boolean = { true },
+        onChunkReady: suspend (samples: ShortArray, gapBeforeSamples: Int) -> Unit,
+    ) {
+        synthesizeChunksStreaming(
+            text = text,
+            sid = sid,
+            speed = speed,
+            shouldContinue = shouldContinue,
+            chunkLoudness = true,
+            onChunkReady = onChunkReady,
+        )
+    }
+
+    private suspend fun synthesizeChunksStreaming(
+        text: String,
+        sid: Int,
+        speed: Float,
+        shouldContinue: () -> Boolean,
+        chunkLoudness: Boolean,
         onChunkReady: suspend (samples: ShortArray, gapBeforeSamples: Int) -> Unit,
     ) {
         val safeSpeed = speed.coerceIn(0.5f, 2.5f)
@@ -157,137 +203,95 @@ class MobeiTtsEngine private constructor(
         } else {
             420
         }
-        val pausePieces = splitPausePieces(text)
-        val normalGapSamples = (sampleRate * (0.075f / safeSpeed.coerceIn(0.85f, 1.35f))).toInt() // 子句间 75ms 自然换气停顿
-        val stammerGapSamples = (sampleRate * (0.185f / safeSpeed.coerceIn(0.85f, 1.35f))).toInt() // 结巴停顿 185ms
-        val hesitationGapSamples = (sampleRate * (0.255f / safeSpeed.coerceIn(0.85f, 1.35f))).toInt() // 省略号犹疑停顿 255ms
+        val speedDiv = safeSpeed.coerceIn(0.85f, 1.35f)
+        val normalGapSamples = (sampleRate * (0.075f / speedDiv)).toInt() // 非苏心音色的子句间 75ms 自然换气停顿
+        val stammerGapSamples = (sampleRate * (0.185f / speedDiv)).toInt() // 结巴停顿 185ms
+        val hesitationGapSamples = (sampleRate * (0.255f / speedDiv)).toInt() // 省略号犹疑停顿 255ms
         var emittedAny = false
         var pendingGapKind = 0 // 0=normal, 1=stammer, 2=hesitation
+        var pendingGapStyle: PhraseStyle? = null
         // 仅超长首句在首个较大意群逗号处提前首包；中短句整句一次推理保留跨逗号连贯语调
+        val wholeTextPieces = splitPausePieces(text)
         val firstClauseMin = when {
             architecture != ModelArchitecture.PIPER_VITS -> 10
-            pausePieces.size == 1 && text.length > 34 -> 12
+            wholeTextPieces.size == 1 && text.length > 34 -> 12
             else -> 20
         }
         val useMale = architecture == ModelArchitecture.PIPER_VITS && sid == PIPER_MALE_SID && secondaryMaleFile != null
         val activeLex = if (useMale) maleLexicon else lexicon
         val toneProfile = resolveToneProfile(sid)
-
-        for ((pIdx, piecePair) in pausePieces.withIndex()) {
-            if (!shouldContinue()) return
-            val (pieceText, nextGapKind) = piecePair
-            val chunks = activeLex.tokenizeToChunks(
-                rawText = pieceText,
-                maxInnerTokens = maxTokens,
-                firstClauseMinWords = if (pIdx == 0) firstClauseMin else 20,
-            )
-            for (chunk in chunks) {
-                if (!shouldContinue()) return
-                val rawFloat = when (architecture) {
-                    ModelArchitecture.KOKORO -> runKokoroChunk(
-                        tokens = chunk,
-                        sid = sid.coerceIn(0, (kokoroSpeakerCount - 1).coerceAtLeast(0)),
-                        speed = safeSpeed,
-                    )
-                    ModelArchitecture.PIPER_VITS -> runPiperChunk(
-                        tokens = chunk,
-                        logicalSid = sid,
-                        speed = safeSpeed,
-                    )
-                }
-                if (rawFloat.isNotEmpty()) {
-                    val processed = postProcessToPcm16(
-                        raw = rawFloat,
-                        sampleRate = sampleRate,
-                        toneProfile = toneProfile,
-                    )
-                    if (processed.isNotEmpty()) {
-                        val gap = when {
-                            !emittedAny -> 0
-                            pendingGapKind == 2 -> hesitationGapSamples
-                            pendingGapKind == 1 -> stammerGapSamples
-                            else -> normalGapSamples
-                        }
-                        pendingGapKind = 0
-                        emittedAny = true
-                        onChunkReady(processed, gap)
-                    }
-                }
-            }
-            if (pIdx < pausePieces.lastIndex && emittedAny && nextGapKind > 0) {
-                pendingGapKind = nextGapKind
-            }
-        }
-    }
-
-    private inline fun runSynthesizeStreaming(
-        text: String,
-        sid: Int,
-        speed: Float,
-        onChunkReady: (samples: ShortArray, gapBeforeSamples: Int) -> Unit,
-    ) {
-        val safeSpeed = speed.coerceIn(0.5f, 2.5f)
-        val maxTokens = if (architecture == ModelArchitecture.KOKORO) {
-            (styleDim0 - 2).coerceIn(64, 480)
+        // 句读语气增强 / 韵律规划仅对苏心轻语极速女声启用，其余音色/架构保持原有行为
+        val expressive = architecture == ModelArchitecture.PIPER_VITS && toneProfile == ToneProfile.SUXIN_SOFT_AIR
+        val plannedUnits = if (expressive) {
+            activeLex.planSpeechUnits(text)
         } else {
-            420
+            listOf(PlannedSpeechUnit(text, 1.0f))
         }
-        val pausePieces = splitPausePieces(text)
-        val normalGapSamples = (sampleRate * (0.075f / safeSpeed.coerceIn(0.85f, 1.35f))).toInt()
-        val stammerGapSamples = (sampleRate * (0.185f / safeSpeed.coerceIn(0.85f, 1.35f))).toInt()
-        val hesitationGapSamples = (sampleRate * (0.255f / safeSpeed.coerceIn(0.85f, 1.35f))).toInt()
-        var emittedAny = false
-        var pendingGapKind = 0
-        val firstClauseMin = when {
-            architecture != ModelArchitecture.PIPER_VITS -> 10
-            pausePieces.size == 1 && text.length > 34 -> 12
-            else -> 20
-        }
-        val useMale = architecture == ModelArchitecture.PIPER_VITS && sid == PIPER_MALE_SID && secondaryMaleFile != null
-        val activeLex = if (useMale) maleLexicon else lexicon
-        val toneProfile = resolveToneProfile(sid)
 
-        for ((pIdx, piecePair) in pausePieces.withIndex()) {
-            val (pieceText, nextGapKind) = piecePair
-            val chunks = activeLex.tokenizeToChunks(
-                rawText = pieceText,
-                maxInnerTokens = maxTokens,
-                firstClauseMinWords = if (pIdx == 0) firstClauseMin else 20,
-            )
-            for (chunk in chunks) {
-                val rawFloat = when (architecture) {
-                    ModelArchitecture.KOKORO -> runKokoroChunk(
-                        tokens = chunk,
-                        sid = sid.coerceIn(0, (kokoroSpeakerCount - 1).coerceAtLeast(0)),
-                        speed = safeSpeed,
-                    )
-                    ModelArchitecture.PIPER_VITS -> runPiperChunk(
-                        tokens = chunk,
-                        logicalSid = sid,
-                        speed = safeSpeed,
-                    )
-                }
-                if (rawFloat.isNotEmpty()) {
-                    val processed = postProcessToPcm16(
-                        raw = rawFloat,
-                        sampleRate = sampleRate,
-                        toneProfile = toneProfile,
-                    )
-                    if (processed.isNotEmpty()) {
-                        val gap = when {
-                            !emittedAny -> 0
-                            pendingGapKind == 2 -> hesitationGapSamples
-                            pendingGapKind == 1 -> stammerGapSamples
-                            else -> normalGapSamples
+        for ((uIdx, unit) in plannedUnits.withIndex()) {
+            if (!shouldContinue()) return
+            val pausePieces = splitPausePieces(unit.text)
+            for ((pIdx, piecePair) in pausePieces.withIndex()) {
+                if (!shouldContinue()) return
+                val (pieceText, nextGapKind) = piecePair
+                val chunks = activeLex.tokenizeToChunks(
+                    rawText = pieceText,
+                    maxInnerTokens = maxTokens,
+                    firstClauseMinWords = if (uIdx == 0 && pIdx == 0) firstClauseMin else 20,
+                )
+                val pieceEllipsis = endsWithEllipsis(pieceText)
+                for ((cIdx, chunk) in chunks.withIndex()) {
+                    if (!shouldContinue()) return
+                    val isLastOverall = uIdx == plannedUnits.lastIndex &&
+                        pIdx == pausePieces.lastIndex &&
+                        cIdx == chunks.lastIndex
+                    val trailingEllipsis = cIdx == chunks.lastIndex && pieceEllipsis
+                    val style = detectChunkStyle(chunk, trailingEllipsis, isLastOverall)
+                    val chunkSpeed = if (expressive) {
+                        (safeSpeed * style.speedFactor * unit.numberSpeedBoost).coerceIn(0.5f, 2.5f)
+                    } else {
+                        safeSpeed
+                    }
+                    val rawFloat = when (architecture) {
+                        ModelArchitecture.KOKORO -> runKokoroChunk(
+                            tokens = chunk,
+                            sid = sid.coerceIn(0, (kokoroSpeakerCount - 1).coerceAtLeast(0)),
+                            speed = safeSpeed,
+                        )
+                        ModelArchitecture.PIPER_VITS -> runPiperChunk(
+                            tokens = chunk,
+                            logicalSid = sid,
+                            speed = chunkSpeed,
+                            lengthScaleAdd = if (expressive) unit.shortSentenceLengthAdd else 0f,
+                        )
+                    }
+                    if (rawFloat.isNotEmpty()) {
+                        val processed = postProcessToPcm16(
+                            raw = rawFloat,
+                            sampleRate = sampleRate,
+                            toneProfile = toneProfile,
+                            phraseStyle = style,
+                            chunkLoudness = chunkLoudness,
+                        )
+                        if (processed.isNotEmpty()) {
+                            val prevStyle = pendingGapStyle
+                            val gap = when {
+                                !emittedAny -> 0
+                                pendingGapKind == 2 -> hesitationGapSamples
+                                pendingGapKind == 1 -> stammerGapSamples
+                                expressive && prevStyle != null -> (sampleRate * (prevStyle.gapMs / 1000f / speedDiv)).toInt()
+                                else -> normalGapSamples
+                            }
+                            pendingGapKind = 0
+                            pendingGapStyle = style
+                            emittedAny = true
+                            onChunkReady(processed, gap)
                         }
-                        pendingGapKind = 0
-                        emittedAny = true
-                        onChunkReady(processed, gap)
                     }
                 }
-            }
-            if (pIdx < pausePieces.lastIndex && emittedAny && nextGapKind > 0) {
-                pendingGapKind = nextGapKind
+                if (pIdx < pausePieces.lastIndex && emittedAny && nextGapKind > 0) {
+                    pendingGapKind = nextGapKind
+                }
             }
         }
     }
@@ -314,7 +318,7 @@ class MobeiTtsEngine private constructor(
         }
     }
 
-    private fun runPiperChunk(tokens: LongArray, logicalSid: Int, speed: Float): FloatArray {
+    private fun runPiperChunk(tokens: LongArray, logicalSid: Int, speed: Float, lengthScaleAdd: Float = 0f): FloatArray {
         val maleSession = if (logicalSid == PIPER_MALE_SID) getOrLoadMaleSession() else null
         val useMaleSession = maleSession != null
         val activeSession = maleSession ?: primarySession
@@ -325,7 +329,7 @@ class MobeiTtsEngine private constructor(
         val sidName = inputNames.firstOrNull { it == "sid" }
         val langIdName = inputNames.firstOrNull { it == "langid" }
 
-        val lengthScale = (piperLengthScale / speed).coerceIn(0.35f, 2.5f)
+        val lengthScale = ((piperLengthScale + lengthScaleAdd) / speed).coerceIn(0.35f, 2.5f)
         val activeNoiseScale = if (useMaleSession) maleNoiseScale else piperNoiseScale
         val activeNoiseW = if (useMaleSession) maleNoiseW else piperNoiseW
         val scalesArr = floatArrayOf(activeNoiseScale, lengthScale, activeNoiseW)
@@ -441,6 +445,22 @@ class MobeiTtsEngine private constructor(
     companion object {
         const val PIPER_FEMALE_SID = 0
         const val PIPER_MALE_SID = 1
+
+        /** 苏心轻语推理参数：平衡声调稳定性与自然气声，避免 noise_scale 过低发干发哑。 */
+        const val SUXIN_NOISE_SCALE = 0.55f
+        const val SUXIN_LENGTH_SCALE = 1.04f
+        const val SUXIN_NOISE_W = 0.72f
+
+        /** 苏心轻语高频"空气感"补偿：温和抬升 +1.2 dB，保留通透度同时避免放大 int8 高频颗粒导致沙哑。 */
+        const val SUXIN_AIR_SHELF_HZ = 4800.0
+        const val SUXIN_AIR_SHELF_DB = 1.2
+        const val SUXIN_AIR_SHELF_SLOPE = 0.55
+
+        /** 分块首尾处理：首部保留 45 ms 自然起音包络；尾部保留 28 ms 并以 24 ms 余弦淡出，完整保留末字自然气声衰减。 */
+        internal const val CHUNK_ONSET_PAD_SEC = 0.045f
+        internal const val CHUNK_TAIL_PAD_SEC = 0.028f
+        internal const val CHUNK_FADE_IN_SEC = 0.008f
+        internal const val CHUNK_FADE_OUT_SEC = 0.024f
 
         const val DEFAULT_FEMALE_SID = 3  // Kokoro zf_001
         const val DEFAULT_FEMALE_DIALOG_SID = 14 // Kokoro zf_021
@@ -690,11 +710,13 @@ class MobeiTtsEngine private constructor(
                 val nSpeakersMeta = meta["n_speakers"]?.toIntOrNull() ?: 1
                 val metaNoiseScale = meta["noise_scale"]?.toFloatOrNull() ?: 0.667f
                 val metaNoiseW = meta["noise_w"]?.toFloatOrNull() ?: 0.8f
-                val noiseScale = if (isPrimarySuxin) 0.30f else metaNoiseScale.coerceAtMost(0.50f)
-                val lengthScale = meta["length_scale"]?.toFloatOrNull() ?: 1.0f
-                val noiseW = if (isPrimarySuxin) 0.44f else metaNoiseW.coerceAtMost(0.62f)
-                val maleNoiseScale = if (isMaleSuxin) 0.30f else 0.48f
-                val maleNoiseW = if (isMaleSuxin) 0.44f else 0.60f
+                // 苏心轻语采用风格网格实测选定的参数（noise_scale 0.60 / noise_w 0.80 / length_scale 1.04：
+                // 句间停顿与字音更从容，同时保持自然语调起伏）；其余 Piper 模型仍按原规则压低随机性
+                val noiseScale = if (isPrimarySuxin) SUXIN_NOISE_SCALE else metaNoiseScale.coerceAtMost(0.50f)
+                val lengthScale = if (isPrimarySuxin) SUXIN_LENGTH_SCALE else (meta["length_scale"]?.toFloatOrNull() ?: 1.0f)
+                val noiseW = if (isPrimarySuxin) SUXIN_NOISE_W else metaNoiseW.coerceAtMost(0.62f)
+                val maleNoiseScale = if (isMaleSuxin) metaNoiseScale else 0.48f
+                val maleNoiseW = if (isMaleSuxin) metaNoiseW else 0.60f
 
                 val speakers = when {
                     secondaryFile != null && isPrimarySuxin -> listOf(
@@ -782,12 +804,20 @@ class MobeiTtsEngine private constructor(
         }
 
         internal fun postProcessToPcm16(raw: FloatArray, sampleRate: Int): ShortArray =
-            postProcessToPcm16(raw, sampleRate, ToneProfile.NEUTRAL)
+            postProcessToPcm16(raw, sampleRate, ToneProfile.NEUTRAL, PhraseStyle.STATEMENT)
 
         internal fun postProcessToPcm16(
             raw: FloatArray,
             sampleRate: Int,
             toneProfile: ToneProfile,
+        ): ShortArray = postProcessToPcm16(raw, sampleRate, toneProfile, PhraseStyle.STATEMENT)
+
+        internal fun postProcessToPcm16(
+            raw: FloatArray,
+            sampleRate: Int,
+            toneProfile: ToneProfile,
+            phraseStyle: PhraseStyle,
+            chunkLoudness: Boolean = false,
         ): ShortArray {
             if (raw.isEmpty()) return ShortArray(0)
             var peak = 0f
@@ -797,24 +827,26 @@ class MobeiTtsEngine private constructor(
             }
             if (peak < 1e-6f) return ShortArray(0)
 
-            // 1. 相对+底噪双重阈值裁剪首尾空白（保留 45ms 自然呼吸包络，防止削掉轻辅音与气声尾韵）
+            // 1. 相对+底噪双重阈值裁剪首尾空白：首部保留 45 ms 自然起音包络（防削掉轻辅音），
+            //    尾部仅保留 15 ms 并以 24 ms 余弦淡出覆盖末字衰减段，避免收尾硬切感
             val threshold = maxOf(peak * 0.004f, 0.0008f)
-            val padSamples = (sampleRate * 0.045f).toInt()
+            val onsetPad = (sampleRate * CHUNK_ONSET_PAD_SEC).toInt()
+            val tailPad = (sampleRate * CHUNK_TAIL_PAD_SEC).toInt()
             var start = 0
             while (start < raw.size && abs(raw[start]) < threshold) start++
             var end = raw.size - 1
             while (end > start && abs(raw[end]) < threshold) end--
 
             if (start >= end) return ShortArray(0)
-            val sIdx = (start - padSamples).coerceAtLeast(0)
-            val eIdx = (end + padSamples).coerceAtMost(raw.size - 1)
+            val sIdx = (start - onsetPad).coerceAtLeast(0)
+            val eIdx = (end + tailPad).coerceAtMost(raw.size - 1)
             val len = eIdx - sIdx + 1
 
             // 2. 直流偏置消除并拷入连续工作缓冲
             var sum = 0.0
             for (i in sIdx..eIdx) sum += raw[i]
             val mean = (sum / len).toFloat()
-            val work = FloatArray(len)
+            var work = FloatArray(len)
             for (i in 0 until len) {
                 work[i] = raw[sIdx + i] - mean
             }
@@ -828,26 +860,52 @@ class MobeiTtsEngine private constructor(
                 ToneProfile.MALE_BARITONE_SMOOTH -> {
                     applyShelfBiquad(work, sampleRate, freqHz = 5200.0, gainDb = -1.8, highShelf = true)
                 }
+                // 苏心轻语：实测 2.5–4.5 kHz 无窄带共振（3.75–4.6 kHz 反为低谷），不加窄 Q 钟形滤波；
+                // 改为一条宽带缓坡高架补充 4.5 kHz 以上空气感/齿音通透度，抵消模型自身的偏暗滚降
                 ToneProfile.SUXIN_SOFT_AIR -> {
-                    applyShelfBiquad(work, sampleRate, freqHz = 5800.0, gainDb = -1.4, highShelf = true)
+                    applyShelfBiquad(
+                        samples = work,
+                        sampleRate = sampleRate,
+                        freqHz = SUXIN_AIR_SHELF_HZ,
+                        gainDb = SUXIN_AIR_SHELF_DB,
+                        highShelf = true,
+                        slope = SUXIN_AIR_SHELF_SLOPE,
+                    )
                 }
                 ToneProfile.NEUTRAL -> Unit
             }
 
-            // 4. 长短句一致的轻度响度均衡（仅作用于有效有声段，绝不放大极短气声与静音底噪）
-            var sqSum = 0.0
-            for (v in work) sqSum += v * v
-            val rms = kotlin.math.sqrt(sqSum / len).toFloat()
-            val gain = if (len >= (sampleRate * 0.18f).toInt() && rms > 0.014f) {
-                (0.105f / rms).coerceIn(0.78f, 1.55f)
-            } else {
-                1.0f
+            // 3b. 句末语调轮廓塑形（默认旁路 TD-PSOLA 波形改调：实测会引入颗粒感/失真，
+            // 语调起伏交还 VITS 原生 length_scale 与标点停顿；仅 -Dmobei.prosody.psola=true 时启用做 A/B）
+            if (toneProfile == ToneProfile.SUXIN_SOFT_AIR &&
+                System.getProperty("mobei.prosody.psola", "false").toBoolean()
+            ) {
+                val shaped = runCatching { ProsodyShaper.shape(work, sampleRate, phraseStyle) }.getOrNull()
+                if (shaped != null && shaped.size == work.size) {
+                    work = shaped
+                }
             }
 
-            // 5. C1 连续软膝限幅器（消除旧版 0.92->tanh 的 21% 阶跃突变）+ 8ms 余弦淡入淡出
+            // 4. 逐块轻度响度均衡（仅流式路径启用；整段一次性合成由 MobeiMastering 做整段 LUFS 归一）
+            var baseGain = 1.0f
+            if (chunkLoudness) {
+                var sqSum = 0.0
+                for (v in work) sqSum += v * v
+                val rms = kotlin.math.sqrt(sqSum / len).toFloat()
+                baseGain = if (len >= (sampleRate * 0.18f).toInt() && rms > 0.014f) {
+                    (0.105f / rms).coerceIn(0.78f, 1.55f)
+                } else {
+                    1.0f
+                }
+            }
+            // 感叹句额外抬升 10% 局部响度，形成语气对比（整段母带/限幅器兜底防削波）
+            val gain = baseGain * phraseStyle.gainFactor
+
+            // 5. C1 连续软膝限幅器（消除旧版 0.92->tanh 的 21% 阶跃突变）+ 8ms 淡入 + 24ms 余弦淡出
             val knee = 0.84f
             val headroom = 0.145f // 上限渐近 0.985f，在 x=0.84 处值和一阶导数完全连续
-            val fadeSamples = minOf((sampleRate * 0.008f).toInt().coerceAtLeast(1), len / 4)
+            val fadeInSamples = minOf((sampleRate * CHUNK_FADE_IN_SEC).toInt().coerceAtLeast(1), len / 2)
+            val fadeOutSamples = minOf((sampleRate * CHUNK_FADE_OUT_SEC).toInt().coerceAtLeast(1), len / 2)
             val out = ShortArray(len)
             for (i in 0 until len) {
                 var v = work[i] * gain
@@ -856,11 +914,11 @@ class MobeiTtsEngine private constructor(
                     val soft = knee + headroom * tanh(((av - knee) / headroom).toDouble()).toFloat()
                     v = if (v >= 0f) soft else -soft
                 }
-                if (i < fadeSamples) {
-                    val t = i.toDouble() / fadeSamples.toDouble()
+                if (i < fadeInSamples) {
+                    val t = i.toDouble() / fadeInSamples.toDouble()
                     v *= (0.5 * (1.0 - kotlin.math.cos(kotlin.math.PI * t))).toFloat()
-                } else if (i >= len - fadeSamples) {
-                    val t = (len - 1 - i).toDouble() / fadeSamples.toDouble()
+                } else if (i >= len - fadeOutSamples) {
+                    val t = (len - 1 - i).toDouble() / fadeOutSamples.toDouble()
                     v *= (0.5 * (1.0 - kotlin.math.cos(kotlin.math.PI * t))).toFloat()
                 }
                 val scaled = (v * 32767f).roundToInt().coerceIn(-32768, 32767)
@@ -875,6 +933,7 @@ class MobeiTtsEngine private constructor(
             freqHz: Double,
             gainDb: Double,
             highShelf: Boolean,
+            slope: Double = 0.72,
         ) {
             if (samples.isEmpty() || sampleRate <= 0) return
             val clampedFc = freqHz.coerceIn(60.0, sampleRate * 0.45)
@@ -882,7 +941,6 @@ class MobeiTtsEngine private constructor(
             val w0 = 2.0 * kotlin.math.PI * clampedFc / sampleRate
             val cosW = kotlin.math.cos(w0)
             val sinW = kotlin.math.sin(w0)
-            val slope = 0.72
             val alpha = sinW / 2.0 * kotlin.math.sqrt((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0)
             val twoSqrtAAlpha = 2.0 * kotlin.math.sqrt(a) * alpha
 

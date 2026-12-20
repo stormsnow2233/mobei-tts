@@ -6,6 +6,16 @@ import java.nio.ByteOrder
 import java.text.Normalizer
 
 /**
+ * 韵律规划后的单个推理单元：原文片段 + 仅作用于该单元的局部语速放大系数（1.0 表示不加速），
+ * 以及短句收尾从容度所需的额外 `length_scale`（0 表示不追加）。
+ */
+internal data class PlannedSpeechUnit(
+    val text: String,
+    val numberSpeedBoost: Float = 1.0f,
+    val shortSentenceLengthAdd: Float = 0f,
+)
+
+/**
  * 漠北本地 TTS 词典与音素分词器：
  * - 解析 Kokoro `tokens.txt`（严格保留空格 Token ` 16` 等单字符符号）
  * - 解析 `lexicon-zh.txt`（含多字连读变调词库）与 `lexicon-us-en.txt` 直接存为紧凑 `IntArray`
@@ -73,6 +83,244 @@ class MobeiLexicon private constructor(
         }
         return allChunks
     }
+
+    /**
+     * 表达型音色（苏心轻语）的韵律规划：把原文切成若干推理单元，并给出每个单元的局部语速放大系数。
+     *
+     * - **含数字分句局部加速**：含阿拉伯数字读法的分句会被单独切成一个单元，含小数读法（"点"，含小数/温度/百分比/时间）
+     *   加速 [NUMBER_BOOST_DECIMAL]，其余整数类加速 [NUMBER_BOOST_INTEGER]；相邻的普通分句仍合并为一个单元，
+     *   保持原有"跨逗号连贯合成"的行为；
+     * - **长无标点分句微停顿**：超过 [MICRO_PAUSE_MAX_WORDS] 词且正文无停顿标点的超长分句，在词典词边界安全的
+     *   平衡位置拆成若干段，非末段末尾补 `,` 让模型拿到延续停顿符，并触发 90ms 的自然换气间隔；
+     * - **短句从容收尾**：整段朗读词数不超过 [SHORT_SENTENCE_MAX_WORDS] 时，为各单元追加
+     *   [SHORT_SENTENCE_LENGTH_ADD] 的 `length_scale`（基准 1.04 → 1.08，约慢 4%），让句尾不再仓促；
+     * - 若整段既无数字分句也无需微停顿，仍返回原文单单元，避免改变分词与跨逗号连贯性。
+     */
+    internal fun planSpeechUnits(
+        rawText: String,
+        allowMicroPause: Boolean = true,
+        allowNumberSpeedup: Boolean = true,
+    ): List<PlannedSpeechUnit> {
+        if (rawText.isBlank()) return listOf(PlannedSpeechUnit(rawText))
+        val shortAdd = if (countSpokenWords(rawText, rawText.length) <= SHORT_SENTENCE_MAX_WORDS) {
+            SHORT_SENTENCE_LENGTH_ADD
+        } else {
+            0f
+        }
+        val clauses = splitRawClauses(rawText)
+        class ClauseInfo(val raw: String, val numberBoost: Float, val microParts: List<String>?)
+        val infos = clauses.map { clause ->
+            val boost = if (allowNumberSpeedup) numberBoostFor(clause) else 1f
+            val micro = if (allowMicroPause) microSplitClause(clause) else null
+            ClauseInfo(clause, boost, micro)
+        }
+        if (infos.none { it.numberBoost != 1f || it.microParts != null }) {
+            return listOf(PlannedSpeechUnit(rawText, shortSentenceLengthAdd = shortAdd))
+        }
+        val units = ArrayList<PlannedSpeechUnit>()
+        val pending = StringBuilder()
+        fun flushPending() {
+            if (pending.isEmpty()) return
+            val text = pending.toString()
+            pending.setLength(0)
+            if (text.isNotBlank()) units.add(PlannedSpeechUnit(text, 1f, shortAdd))
+        }
+        for (info in infos) {
+            val parts = info.microParts
+            if (parts != null) {
+                flushPending()
+                for ((idx, part) in parts.withIndex()) {
+                    val partText = if (idx < parts.lastIndex) part + "," else part
+                    val boost = if (allowNumberSpeedup) numberBoostFor(partText) else 1f
+                    units.add(PlannedSpeechUnit(partText, boost, shortAdd))
+                }
+            } else if (info.numberBoost != 1f) {
+                flushPending()
+                units.add(PlannedSpeechUnit(info.raw, info.numberBoost, shortAdd))
+            } else {
+                pending.append(info.raw)
+            }
+        }
+        flushPending()
+        return units.ifEmpty { listOf(PlannedSpeechUnit(rawText, shortSentenceLengthAdd = shortAdd)) }
+    }
+
+    /** 分句是否含数字读法；含"点"（小数/温度/百分比/时间）返回 1.08，其余数字读法 1.04，无数字 1.0。 */
+    private fun numberBoostFor(text: String): Float {
+        val norm = MobeiTextNormalizer.normalizeWithNumberSpans(Normalizer.normalize(text, Normalizer.Form.NFC))
+        if (norm.numberSpans.isEmpty()) return 1.0f
+        val hasDecimalReading = norm.numberSpans.any { span -> span.any { norm.text[it] == '点' } }
+        return if (hasDecimalReading) NUMBER_BOOST_DECIMAL else NUMBER_BOOST_INTEGER
+    }
+
+    /** 对超长无标点分句做平衡微停顿拆分；不需要或找不到安全词边界时返回 null。 */
+    private fun microSplitClause(clause: String): List<String>? {
+        // 正文结束位置：末尾标点、闭引号/括号与空白不算正文
+        var contentEnd = clause.length
+        while (contentEnd > 0) {
+            val c = clause[contentEnd - 1]
+            if (c.isWhitespace() || isClauseBoundaryChar(c) || CLOSING_MARKS.indexOf(c) >= 0 || c == '…' || c == '—') {
+                contentEnd--
+            } else {
+                break
+            }
+        }
+        if (contentEnd <= 0) return null
+        val content = clause.substring(0, contentEnd)
+        // 含省略号/破折号的停顿已由 splitPausePieces 处理，不再二次拆分
+        if (content.any { it == '…' || it == '—' }) return null
+        val totalWords = countSpokenWords(content, content.length)
+        if (totalWords <= MICRO_PAUSE_MAX_WORDS) return null
+        val partsCount = (totalWords + MICRO_PAUSE_MAX_WORDS - 1) / MICRO_PAUSE_MAX_WORDS
+        if (partsCount < 2) return null
+
+        val prefixWords = IntArray(contentEnd + 1)
+        var inAscii = false
+        for (i in 0 until contentEnd) {
+            val c = content[i]
+            prefixWords[i + 1] = prefixWords[i]
+            when {
+                MobeiTextNormalizer.isCjk(c) -> {
+                    if (inAscii) {
+                        prefixWords[i + 1]++
+                        inAscii = false
+                    }
+                    prefixWords[i + 1]++
+                }
+                c.isLetterOrDigit() -> {
+                    if (!inAscii) {
+                        prefixWords[i + 1]++
+                        inAscii = true
+                    }
+                }
+                else -> inAscii = false
+            }
+        }
+
+        val boundaries = ArrayList<Int>(partsCount - 1)
+        var prevBoundary = 0
+        for (partIdx in 0 until partsCount - 1) {
+            val remainingParts = partsCount - partIdx
+            val wordsAtPrev = prefixWords[prevBoundary]
+            val targetWords = (totalWords - wordsAtPrev).toDouble() / remainingParts
+            val minWordsAbs = wordsAtPrev + MICRO_PAUSE_MIN_PART_WORDS
+            val maxWordsAbs = totalWords - (remainingParts - 1) * MICRO_PAUSE_MIN_PART_WORDS
+            var bestP = -1
+            var bestScore = Double.MAX_VALUE
+            for (p in prevBoundary + 1 until contentEnd) {
+                if (!isSafeBreak(content, p)) continue
+                val w = prefixWords[p]
+                if (w < minWordsAbs || w > maxWordsAbs) continue
+                val left = content[p - 1]
+                val right = content[p]
+                var score = kotlin.math.abs(w - (wordsAtPrev + targetWords))
+                if (PREFERRED_BREAK_AFTER.indexOf(left) >= 0) score -= 0.9
+                if (PREFERRED_BREAK_BEFORE.indexOf(right) >= 0) score -= 0.8
+                if (BAD_BREAK_AFTER.indexOf(left) >= 0) score += 2.0
+                if (right == '的' || right == '地' || right == '得' || right == '了' || right == '着' || right == '过') score += 1.5
+                if (score < bestScore) {
+                    bestScore = score
+                    bestP = p
+                }
+            }
+            if (bestP <= prevBoundary) return null
+            boundaries.add(bestP)
+            prevBoundary = bestP
+        }
+
+        val parts = ArrayList<String>(partsCount)
+        var start = 0
+        for (b in boundaries) {
+            val piece = content.substring(start, b).trim()
+            if (piece.isEmpty()) return null
+            parts.add(piece)
+            start = b
+        }
+        val tailContent = content.substring(start).trim()
+        if (tailContent.isEmpty()) return null
+        parts.add(tailContent + clause.substring(contentEnd).trimEnd())
+        return parts
+    }
+
+    /** 边界是否落在词典多字词内部：是则视为不安全断点（避免把"世界/大雪"等词切碎导致读音异常）。 */
+    private fun isSafeBreak(text: String, p: Int): Boolean {
+        if (p <= 0 || p >= text.length) return false
+        if (!MobeiTextNormalizer.isCjk(text[p - 1]) || !MobeiTextNormalizer.isCjk(text[p])) return false
+        var runStart = p - 1
+        while (runStart > 0 && MobeiTextNormalizer.isCjk(text[runStart - 1])) runStart--
+        var runEnd = p + 1
+        while (runEnd < text.length && MobeiTextNormalizer.isCjk(text[runEnd])) runEnd++
+        val maxLen = minOf(maxPhraseLen, runEnd - runStart)
+        for (len in 2..maxLen) {
+            val lo = maxOf(runStart, p - len + 1)
+            val hi = minOf(p - 1, runEnd - len)
+            for (s in lo..hi) {
+                if (lexicon.containsKey(text.substring(s, s + len))) return false
+            }
+        }
+        return true
+    }
+
+    private fun countSpokenWords(text: String, endExclusive: Int): Int {
+        var count = 0
+        var inAscii = false
+        for (i in 0 until endExclusive) {
+            val ch = text[i]
+            when {
+                MobeiTextNormalizer.isCjk(ch) -> {
+                    if (inAscii) {
+                        count++
+                        inAscii = false
+                    }
+                    count++
+                }
+                ch.isLetterOrDigit() -> {
+                    if (!inAscii) {
+                        count++
+                        inAscii = true
+                    }
+                }
+                else -> inAscii = false
+            }
+        }
+        return count
+    }
+
+    private fun isClauseBoundaryChar(c: Char): Boolean = c in CLAUSE_PUNCT_CHARS
+
+    /** 原文按标点分句（保留标点与后续闭引号/括号/空白），数字内部的小数点、冒号、千分位逗号不切分。 */
+    internal fun splitRawClauses(raw: String): List<String> {
+        val out = ArrayList<String>()
+        val n = raw.length
+        var start = 0
+        var i = 0
+        while (i < n) {
+            if (isClauseBoundaryAt(raw, i)) {
+                var j = i + 1
+                while (j < n && isClauseBoundaryAt(raw, j)) j++
+                while (j < n && (CLOSING_MARKS.indexOf(raw[j]) >= 0 || raw[j].isWhitespace())) j++
+                out.add(raw.substring(start, j))
+                start = j
+                i = j
+            } else {
+                i++
+            }
+        }
+        if (start < n) out.add(raw.substring(start))
+        return out.ifEmpty { listOf(raw) }
+    }
+
+    private fun isClauseBoundaryAt(s: String, i: Int): Boolean {
+        val c = s[i]
+        return when (c) {
+            '，', '。', '！', '？', '；', '、', '：', '!', '?', ';' -> true
+            ',', '.', ':' -> !isDigitAdjacent(s, i)
+            else -> false
+        }
+    }
+
+    private fun isDigitAdjacent(s: String, i: Int): Boolean =
+        (i > 0 && s[i - 1].isDigit()) || (i + 1 < s.length && s[i + 1].isDigit())
 
     internal fun tokenizeSentence(sentence: String): LongArray {
         val words = splitIntoWords(sentence)
@@ -150,7 +398,10 @@ class MobeiLexicon private constructor(
                 "地" -> {
                     val isRedup = prev1 != null && prev2 != null && prev1 == prev2 && MobeiTextNormalizer.isCjk(prev1)
                     val isAdvPrefix = ADVERBIAL_DE_PREFIXES.any { prevCtx.endsWith(it) }
-                    if (isRedup || isAdvPrefix) resolvePhones("d", "e", "5") else null
+                    val isGeneralAdvDe = prev1 != null && next1 != null &&
+                        MobeiTextNormalizer.isCjk(prev1) && MobeiTextNormalizer.isCjk(next1) &&
+                        prev1 !in NOUN_DI_PREV_CHARS && next1 !in NOUN_DI_NEXT_CHARS
+                    if (isRedup || isAdvPrefix || isGeneralAdvDe) resolvePhones("d", "e", "5") else null
                 }
                 "得" -> {
                     val modalBlockedPrev = prev1 != null && prev1 in "值觉记舍懒显变免省恨巴获求赢懂"
@@ -248,7 +499,22 @@ class MobeiLexicon private constructor(
                     } else if (isPiper && len == 1) {
                         val contextual = resolveContextualOverride(i, w)
                         val emitArr = contextual ?: found
-                        for (tid in emitArr) appendId(tid.toLong())
+                        val nextW = words.getOrNull(i + 1)
+                        val isTone3Redup = contextual == null && w.length == 1 && MobeiTextNormalizer.isCjk(w[0]) &&
+                            nextW == w && emitArr.any { it == 66 }
+                        if (isTone3Redup) {
+                            var sandhiDone = false
+                            for (tid in emitArr) {
+                                if (!sandhiDone && tid == 66) {
+                                    appendId(65L) // AA 叠词三声连读变二声（如 缓缓/紧紧/好好）
+                                    sandhiDone = true
+                                } else {
+                                    appendId(tid.toLong())
+                                }
+                            }
+                        } else {
+                            for (tid in emitArr) appendId(tid.toLong())
+                        }
                     } else {
                         for (tid in found) appendId(tid.toLong())
                     }
@@ -312,6 +578,37 @@ class MobeiLexicon private constructor(
                 }
                 i++
             }
+        }
+
+        if (isPiper) {
+            // 通用普通话连续上声（三声 66）变调：句内不被标点隔开的连续三声按韵律分组变为二声（65）
+            // 如 3+3 -> 2+3（握紧手中/我得先走），3+3+3 -> 2+2+3，3+3+3+3 -> 2+3+2+3（我得赶紧）
+            val run = ArrayList<Int>(8)
+            fun flushTone3Run() {
+                val k = run.size
+                if (k == 2) {
+                    ids[run[0]] = 65L
+                } else if (k == 3) {
+                    ids[run[0]] = 65L
+                    ids[run[1]] = 65L
+                } else if (k == 4) {
+                    ids[run[0]] = 65L
+                    ids[run[2]] = 65L
+                } else if (k >= 5) {
+                    for (m in 0 until k - 1) {
+                        if (m % 2 == 0 || m == k - 2) ids[run[m]] = 65L
+                    }
+                }
+                run.clear()
+            }
+            for (pos in ids.indices) {
+                val tid = ids[pos]
+                when (tid) {
+                    66L -> run.add(pos)
+                    64L, 65L, 67L, 68L, 69L, 70L, 71L, 72L -> flushTone3Run()
+                }
+            }
+            flushTone3Run()
         }
 
         // 确保句末保留停顿标点以稳定语音收尾
@@ -403,6 +700,24 @@ class MobeiLexicon private constructor(
 
     companion object {
         const val MAX_INNER_TOKENS = 480
+
+        /** 长无标点分句微停顿阈值：超过该词数则按此上限平衡拆分。 */
+        const val MICRO_PAUSE_MAX_WORDS = 22
+        const val MICRO_PAUSE_MIN_PART_WORDS = 4
+
+        /** 含数字分句的局部语速放大系数（整数类 / 含"点"的小数·温度·百分比·时间类）。 */
+        const val NUMBER_BOOST_INTEGER = 1.04f
+        const val NUMBER_BOOST_DECIMAL = 1.08f
+
+        /** 短句从容收尾：整段不超过该朗读词数时，追加的 length_scale（基准 1.04 → 1.08，约慢 4%）。 */
+        const val SHORT_SENTENCE_MAX_WORDS = 10
+        const val SHORT_SENTENCE_LENGTH_ADD = 0.04f
+
+        private val CLAUSE_PUNCT_CHARS = charArrayOf('，', ',', '。', '.', '！', '!', '？', '?', '；', ';', '、', '：', ':')
+        private const val CLOSING_MARKS = "”’」』）)》】\"'"
+        private const val PREFERRED_BREAK_AFTER = "的了着过地得吗呢吧啊呀嘛么和与及或而但却就都也又还很最太更把被让给对向从往于在是有时后前里中上来去说道想看见听走站坐起住开放下出进回"
+        private const val PREFERRED_BREAK_BEFORE = "把被和与及或而但却就都也又还很最太更对向从往于在让给使叫同跟"
+        private const val BAD_BREAK_AFTER = "不没很太最更挺真"
         private const val BIN_MAGIC = 0x4D424C58 // "MBLX"
         private const val BIN_VERSION = 1
 
@@ -430,7 +745,7 @@ class MobeiLexicon private constructor(
 
             val cacheFile = File(
                 zhLexiconFile.parentFile,
-                if (isPiper) ".mobei_piper_lex_v1.bin" else ".mobei_kokoro_lex_v1.bin"
+                if (isPiper) ".mobei_piper_lex_v2.bin" else ".mobei_kokoro_lex_v1.bin"
             )
             val cached = runCatching {
                 tryLoadBinaryCache(cacheFile, tokensFile, zhLexiconFile, enLexiconFile, isPiper)
@@ -751,8 +1066,15 @@ class MobeiLexicon private constructor(
         private val ADVERBIAL_DE_PREFIXES = setOf(
             "猛", "逐渐", "渐渐", "不停", "不断", "不住", "不由", "拼命", "迅速", "飞快", "径直",
             "冷静", "平静", "温柔", "惊愕", "疑惑", "愤怒", "无奈", "失望", "下意识",
-            "不动声色", "若无其事", "情不自禁", "不由自主", "小心翼翼",
+            "警觉", "警惕", "悄无声息", "缓缓", "轻声", "低声", "沉声", "急忙", "连忙", "小心", "仔细",
+            "不动声色", "若无其事", "情不自禁", "不由自主", "小心翼翼", "毫不犹豫", "若有所思",
         )
+
+        private const val NOUN_DI_PREV_CHARS =
+            "天大土原本外内各两此某圣禁宝绝空平草雪山湿荒野沙泥水陆盆场阵基墓腹余境田一满遍落倒跪趴躺坐贴扫拖擦种耕翻占圈卖买租批在到离驻守"
+
+        private const val NOUN_DI_NEXT_CHARS =
+            "面方下上表层球图震主狱牢位理盘界势窖洞铁标名租皮契基雷瓜毯步点区道"
 
         private const val VERB_COMPLEMENT_PREV_CHARS =
             "跑走说笑哭喊叫看听写做打吓惊气急累疼痛慌忙抓站坐飞吃喝长变显滑摔热冷好坏快慢高低多少远近亮暗懂惨重轻稳准"
@@ -773,7 +1095,11 @@ class MobeiLexicon private constructor(
             "渐渐地" to arrayOf("j", "ian", "4", "j", "ian", "4", "d", "e", "5"),
             "慢慢地" to arrayOf("m", "an", "4", "m", "an", "4", "d", "e", "5"),
             "轻轻地" to arrayOf("q", "ing", "1", "q", "ing", "1", "d", "e", "5"),
-            "冷冷地" to arrayOf("l", "eng", "3", "l", "eng", "3", "d", "e", "5"),
+            "冷冷地" to arrayOf("l", "eng", "2", "l", "eng", "3", "d", "e", "5"),
+            "缓缓" to arrayOf("h", "uan", "2", "h", "uan", "3"),
+            "缓缓地" to arrayOf("h", "uan", "2", "h", "uan", "3", "d", "e", "5"),
+            "紧紧地" to arrayOf("j", "in", "2", "j", "in", "3", "d", "e", "5"),
+            "狠狠地" to arrayOf("h", "en", "2", "h", "en", "3", "d", "e", "5"),
             "悄悄地" to arrayOf("q", "iao", "1", "q", "iao", "1", "d", "e", "5"),
             "静静地" to arrayOf("j", "ing", "4", "j", "ing", "4", "d", "e", "5"),
             "不停地" to arrayOf("b", "u", "4", "t", "ing", "2", "d", "e", "5"),
