@@ -570,16 +570,37 @@ class MobeiTtsEngine private constructor(
                 ?: PIPER_DUAL_SPEAKERS.firstOrNull { it.sid == sid }?.displayName
                 ?: "离线音色 #$sid"
 
+        internal fun optimizedCacheFileFor(modelPath: String): File? {
+            val src = File(modelPath)
+            val parent = src.parentFile ?: return null
+            if (!src.isFile || src.length() <= 0L) return null
+            val cacheDir = File(parent, ".mobei_cache")
+            return File(cacheDir, "${src.name}_${src.length()}_${src.lastModified()}.opt.onnx")
+        }
+
+        private fun cleanupStaleOptCaches(src: File, keep: File) {
+            val prefix = "${src.name}_"
+            keep.parentFile?.listFiles()?.forEach { f ->
+                if (f != keep && f.name.startsWith(prefix)) {
+                    runCatching { f.delete() }
+                }
+            }
+        }
+
         internal fun createSessionWithOptLevel(
             env: OrtEnvironment,
             modelPath: String,
             threads: Int,
             optLevel: OrtSession.SessionOptions.OptLevel,
+            optimizedModelOutputPath: String? = null,
         ): OrtSession {
             val opts = OrtSession.SessionOptions().apply {
                 setIntraOpNumThreads(threads.coerceIn(1, 6))
                 setInterOpNumThreads(1)
                 setOptimizationLevel(optLevel)
+                if (!optimizedModelOutputPath.isNullOrBlank()) {
+                    setOptimizedModelFilePath(optimizedModelOutputPath)
+                }
             }
             return try {
                 env.createSession(modelPath, opts)
@@ -593,21 +614,64 @@ class MobeiTtsEngine private constructor(
             modelPath: String,
             threads: Int,
         ): OrtSession {
-            return try {
+            val srcFile = File(modelPath)
+            val cacheFile = optimizedCacheFileFor(modelPath)
+
+            // 1. 热启动快路径：命中 .mobei_cache/*.opt.onnx 时直接 NO_OPT 加载，跳过全部图重写与常量折叠
+            if (cacheFile != null && cacheFile.isFile && cacheFile.length() > 1024L) {
+                try {
+                    return createSessionWithOptLevel(
+                        env = env,
+                        modelPath = cacheFile.absolutePath,
+                        threads = threads,
+                        optLevel = OrtSession.SessionOptions.OptLevel.NO_OPT,
+                    )
+                } catch (_: OrtException) {
+                    runCatching { cacheFile.delete() }
+                }
+            }
+
+            // 2. 冷启动路径：首次做 EXTENDED_OPT（失败降级 BASIC_OPT）并将优化图原子落盘到 .mobei_cache/*.opt.onnx
+            cacheFile?.parentFile?.mkdirs()
+            val tmpCache = cacheFile?.let { File(it.parentFile, "${it.nameWithoutExtension}.tmp.onnx") }
+            tmpCache?.let { runCatching { it.delete() } }
+
+            val session = try {
                 createSessionWithOptLevel(
                     env = env,
                     modelPath = modelPath,
                     threads = threads,
-                    optLevel = OrtSession.SessionOptions.OptLevel.ALL_OPT,
+                    optLevel = OrtSession.SessionOptions.OptLevel.EXTENDED_OPT,
+                    optimizedModelOutputPath = tmpCache?.absolutePath,
                 )
             } catch (_: OrtException) {
+                tmpCache?.let { runCatching { it.delete() } }
                 createSessionWithOptLevel(
                     env = env,
                     modelPath = modelPath,
                     threads = threads,
                     optLevel = OrtSession.SessionOptions.OptLevel.BASIC_OPT,
+                    optimizedModelOutputPath = tmpCache?.absolutePath,
                 )
             }
+
+            if (cacheFile != null && tmpCache != null && tmpCache.isFile && tmpCache.length() > 1024L) {
+                runCatching {
+                    if (cacheFile.exists()) cacheFile.delete()
+                    if (tmpCache.renameTo(cacheFile)) {
+                        cleanupStaleOptCaches(srcFile, cacheFile)
+                    } else {
+                        tmpCache.delete()
+                    }
+                }
+            }
+            return session
+        }
+
+        private fun <T> awaitFuture(future: java.util.concurrent.CompletableFuture<T>): T = try {
+            future.get()
+        } catch (e: java.util.concurrent.ExecutionException) {
+            throw e.cause ?: e
         }
 
         @JvmStatic
@@ -626,8 +690,22 @@ class MobeiTtsEngine private constructor(
                 require(modelFile.exists()) { "缺少 Kokoro ONNX 模型文件" }
                 require(zhLexiconFile.exists()) { "缺少中文词典 lexicon-zh.txt" }
 
-                val lexicon = MobeiLexicon.load(tokensFile, zhLexiconFile, enLexiconFile, isPiper = false)
-                val session = createSessionWithFallback(env, modelFile.absolutePath, threads)
+                // 词典加载与 ONNX Session 初始化互不依赖，双线程并行隐藏词典加载耗时
+                val lexiconFuture = java.util.concurrent.CompletableFuture.supplyAsync {
+                    MobeiLexicon.load(tokensFile, zhLexiconFile, enLexiconFile, isPiper = false)
+                }
+                val session = try {
+                    createSessionWithFallback(env, modelFile.absolutePath, threads)
+                } catch (t: Throwable) {
+                    lexiconFuture.cancel(true)
+                    throw t
+                }
+                val lexicon = try {
+                    awaitFuture(lexiconFuture)
+                } catch (t: Throwable) {
+                    runCatching { session.close() }
+                    throw t
+                }
 
                 val meta = session.metadata.customMetadata
                 val sampleRate = meta["sample_rate"]?.toIntOrNull() ?: 24000
@@ -662,7 +740,7 @@ class MobeiTtsEngine private constructor(
                 )
             } else {
                 val onnxFiles = modelDir.listFiles { f ->
-                    f.isFile && f.name.endsWith(".onnx", ignoreCase = true)
+                    f.isFile && f.name.endsWith(".onnx", ignoreCase = true) && !f.name.startsWith(".mobei_")
                 }?.sortedBy { it.name }.orEmpty()
                 require(onnxFiles.isNotEmpty()) { "缺少 Piper ONNX 模型文件" }
 
@@ -694,16 +772,30 @@ class MobeiTtsEngine private constructor(
 
                 val lexiconFile = File(modelDir, "lexicon.txt")
                 require(lexiconFile.exists()) { "缺少中文词典 lexicon.txt" }
-                val lexicon = MobeiLexicon.load(
-                    tokensFile = tokensFile,
-                    zhLexiconFile = lexiconFile,
-                    enLexiconFile = null,
-                    isPiper = true,
-                    groupPadZero = isPrimarySuxin,
-                )
-                val maleLexicon = lexicon.withGroupPadZero(isMaleSuxin)
 
-                val primarySession = createSessionWithFallback(env, primaryFile.absolutePath, threads)
+                // 词典加载与 ONNX Session 初始化并行执行
+                val lexiconFuture = java.util.concurrent.CompletableFuture.supplyAsync {
+                    MobeiLexicon.load(
+                        tokensFile = tokensFile,
+                        zhLexiconFile = lexiconFile,
+                        enLexiconFile = null,
+                        isPiper = true,
+                        groupPadZero = isPrimarySuxin,
+                    )
+                }
+                val primarySession = try {
+                    createSessionWithFallback(env, primaryFile.absolutePath, threads)
+                } catch (t: Throwable) {
+                    lexiconFuture.cancel(true)
+                    throw t
+                }
+                val lexicon = try {
+                    awaitFuture(lexiconFuture)
+                } catch (t: Throwable) {
+                    runCatching { primarySession.close() }
+                    throw t
+                }
+                val maleLexicon = lexicon.withGroupPadZero(isMaleSuxin)
 
                 val meta = primarySession.metadata.customMetadata
                 val sampleRate = meta["sample_rate"]?.toIntOrNull() ?: 22050

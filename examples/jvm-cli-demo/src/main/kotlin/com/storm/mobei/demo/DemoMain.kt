@@ -187,8 +187,11 @@ private fun runStandardBenchmark(modelDir: File, outDir: File) = runBlocking {
         "他回过头，看着漫天星河轻声呢喃：“总有一天，我们会再次相见的。”",
     )
 
-    // 删除已有二进制缓存以测量真实冷启动时间
-    modelDir.listFiles()?.filter { it.name.startsWith(".mobei_") && it.name.endsWith(".bin") }?.forEach { it.delete() }
+    // 删除已有二进制词典缓存与优化图缓存，以测量真实冷启动时间
+    modelDir.listFiles()?.filter {
+        it.name.startsWith(".mobei_") && (it.name.endsWith(".bin") || it.name.endsWith(".ortcache") || it.name.endsWith(".tmp"))
+    }?.forEach { it.delete() }
+    File(modelDir, ".mobei_cache").deleteRecursively()
 
     val tCold0 = System.nanoTime()
     MobeiTtsEngine.open(modelDir).close()
