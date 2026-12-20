@@ -37,5 +37,11 @@ jobs:
           echo "ANDROID_HOME=${SDK_DIR}" >> "$GITHUB_ENV"
       - name: Run core JVM unit tests
         run: ./gradlew :mobei-tts-core:test --no-daemon
-      - name: Compile JVM & Android demo modules
-        run: ./gradlew :examples:jvm-cli-demo:assemble :examples:android-demo:compileDebugKotlin --no-daemon
+      - name: Compile JVM demo & build Mobei Bench Android APK
+        run: ./gradlew :examples:jvm-cli-demo:assemble :examples:android-demo:assembleDebug --no-daemon
+      - name: Upload Mobei Bench APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobei-bench-debug-apk
+          path: examples/android-demo/build/outputs/apk/debug/android-demo-debug.apk
+          retention-days: 30
