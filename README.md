@@ -107,6 +107,28 @@ player.speakArticle(novelChapterText, speakerId = engine.defaultFemaleSid(), spe
 ./gradlew :examples:android-demo:assembleDebug
 ```
 
+## 客观跑分 (Benchmark)
+
+测试环境：`2-vCPU Intel Xeon @ 2.30 GHz`（纯 CPU 推理，无 GPU），评测集为内置 **12 句中文小说标准语料**（覆盖旁白、情绪对话、多音字消歧、三声变调、数字/时间/温度规范化、结巴/省略号停顿与长句），中文 CER 使用 `faster-whisper (small, int8)` 评测：
+
+| 语音包 | 架构 | 模型体积 | 冷/热加载 | 平均首包 TTFA | 实时率 RTF | 吞吐率 | 中文 CER* | 响度 / 削波 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Suxin-Light**（苏心轻语 INT8） | `PIPER_VITS` | 64.1 MB | 5291ms / 3019ms | **161 ms** | **0.041** (24.3x) | **130.8 字/秒** | **14.05%** | -19.7 dBFS / 0.00% |
+| **XiaoYa**（小雅女声） | `PIPER_VITS` | 60.3 MB | 1935ms / 1122ms | 482 ms | 0.111 (9.0x) | 44.4 字/秒 | 16.05% | -19.7 dBFS / 0.00% |
+| **Chaowen**（超文男声） | `PIPER_VITS` | 60.3 MB | 1902ms / 1151ms | 462 ms | 0.104 (9.6x) | 45.5 字/秒 | 17.73% | -19.6 dBFS / 0.00% |
+
+> \* 注：`whisper-small` 对中文文学同音词（如「呢喃/泥南」「细雪/吸血」「长剑/常见」）存在约 5%~8% 的固有 ASR 同音字误差；三套语音包经漠北 DSP 处理后响度均稳定在 `-19.6 ~ -19.7 dBFS`，全程 `0.00%` 削波失真。
+
+复现跑分命令：
+
+```bash
+# 1. 运行 JVM 12 句标准语料测速并导出 WAV + benchmark_report.json
+./gradlew :examples:jvm-cli-demo:run --args="bench /path/to/model_dir ./bench_out/suxin"
+
+# 2. 运行自动化声学指标与中文 CER 评测（需 python3 + faster-whisper + numpy）
+python3 benchmark/eval_benchmark.py ./bench_out/suxin
+```
+
 ## 裁剪 ONNX Runtime Android 体积
 
 默认配置直接引用 Maven Central 上的完整 `onnxruntime-android:1.23.0`。如需将 `.aar` 缩减到约 `10 MB`：
